@@ -414,11 +414,10 @@ body{background:var(--canvas);color:var(--ink)}
 .stop-card-body{display:grid;gap:7px;margin-top:8px}
 .stop-card-body p{margin:0}
 #selected-stop-photo{
-  display:block;width:100%;height:min(165px,24svh);border-radius:7px;
-  background:var(--surface-2);object-fit:contain;object-position:center
+  display:block;width:100%;height:auto;aspect-ratio:300/214;border-radius:7px;
+  object-fit:contain;object-position:center
 }
 @media(orientation:landscape) and (max-height:540px){
   .is-route-viewer .stop-details{width:min(360px,calc(100% - 70px))}
-  .stop-card-body:has(#selected-stop-photo:not([hidden])){grid-template-columns:minmax(102px, .95fr) minmax(0,1.1fr);align-items:center}
-  #selected-stop-photo{height:min(106px,28svh)}
+  .stop-card-body:has(#selected-stop-photo:not([hidden])){grid-template-columns:minmax(0,min(42%,39svh)) minmax(0,1fr);align-items:center}
 }
