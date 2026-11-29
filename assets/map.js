@@ -2,6 +2,7 @@
 const stops = new Map(JSON.parse(document.getElementById('stop-data').textContent).map(s => [s.id,s]));
 const svg = document.getElementById('map-svg');
 const frame = svg.parentElement;
+
 const layers = new Map([...svg.querySelectorAll('g[data-view]')].map(g => [g.dataset.view,g]));
 const views = {"overview": [42.0, 138.0, 957.0, 844.0], "brookmere": [685.5, 184.0, 292.0, 128.5], "lake": [1032.0, 520.0, 559.0, 244.0]};
 const directory = document.getElementById('directory');
@@ -10,74 +11,160 @@ const photo = document.getElementById('shelter-img');
 const plus = document.getElementById('zoom-in');
 const minus = document.getElementById('zoom-out');
 const fit = document.getElementById('zoom-fit');
-let area, box, zoom, drag, lastTrigger;
+let area, box, extent, zoom, drag, lastTrigger, gesture;
+const maxZoom=16;
 const limit = (n, low, high) => Math.max(low, Math.min(high,n));
+const artDefs=svg.querySelector('defs');
+{
+  const g=document.createElementNS(svg.namespaceURI,'g'),path=document.createElementNS(svg.namespaceURI,'path');
+  g.id='airport-access';g.setAttribute('aria-label','Airport access road');
+  for(const [k,v] of Object.entries({d:airportAccess.path,fill:'none',stroke:'#596A68','stroke-width':airportAccess.strokeWidth,'stroke-linecap':airportAccess.lineCap,'stroke-linejoin':'round'}))path.setAttribute(k,v);
+  g.append(path);svg.querySelector('#major-roads').after(g);
+}
+
+const stopMarkers=[...svg.querySelectorAll('g[data-stop]')].map(el=>{const foot=el.querySelector('circle');return {el,x:+foot.getAttribute('cx'),y:+foot.getAttribute('cy'),r:+el.querySelector('.stop-badge').getAttribute('r')};});
+const vectorSigns=[];
+for(const [name,layer] of layers){
+  const [x,y,w,h]=views[name],ns=svg.namespaceURI;
+  const clip=document.createElementNS(ns,'clipPath'),rect=document.createElementNS(ns,'rect');
+  clip.id='workspace-clip-'+name;
+  for(const [key,value] of Object.entries({x,y,width:w,height:h}))rect.setAttribute(key,value);
+  clip.append(rect);artDefs.append(clip);layer.setAttribute('clip-path','url(#'+clip.id+')');
+}
 function redraw() {
-  const [x,y,w,h] = views[area];
-  box.x = limit(box.x,x,x+w-box.w);
-  box.y = limit(box.y,y,y+h-box.h);
+  const {x,y,w,h}=extent;
+  box.x=limit(box.x,x,x+w-box.w);
+  box.y=limit(box.y,y,y+h-box.h);
   svg.setAttribute('viewBox',[box.x,box.y,box.w,box.h].join(' '));
-  svg.dataset.zoomed = String(zoom>1);
-  minus.disabled = fit.disabled = zoom<=1;
-  plus.disabled = zoom>=5;
+  svg.dataset.zoomed=String(zoom>1);
+  svg.classList.toggle('vector-labels',zoom>=2.2);
+  const px=Math.min(svg.clientWidth/box.w,svg.clientHeight/box.h);
+  if(px>0){
+    for(const {el,x,y,r} of stopMarkers){
+      const ratio=limit(px*r,8.5,15)/(px*r);
+      el.setAttribute('transform','translate('+x+' '+y+') scale('+ratio+') translate('+(-x)+' '+(-y)+')');
+    }
+    if(zoom>=2.2){
+      const artScale=+layers.get(area).firstElementChild.transform.baseVal.consolidate().matrix.a;
+      for(const {badge,x,y,w,h} of vectorSigns){
+        const z=Math.min(1,43/(Math.max(w,h)*px*artScale));
+        badge.setAttribute('transform','translate('+(x+w*(1-z)/2)+' '+(y+h*(1-z)/2)+') scale('+w*z/100+' '+h*z/100+')');
+      }
+    }
+  }
+  minus.disabled=fit.disabled=zoom<=1;plus.disabled=zoom>=maxZoom;
+  document.getElementById('map-zoom-label').textContent=Math.round(zoom*100)+'%';
+  svg.dispatchEvent(new Event('map-view-change'));
 }
-function fitArea() {
-  const [x,y,w,h]=views[area];
-  zoom=1;box={x,y,w,h};redraw();
+function refreshExtent(center) {
+  const [x,y,w,h]=views[area],aspect=svg.clientWidth/Math.max(1,svg.clientHeight)||w/h;
+  const ew=Math.max(w,h*aspect),eh=Math.max(h,w/aspect);
+  extent={x:x+(w-ew)/2,y:y+(h-eh)/2,w:ew,h:eh};
+  const bw=ew/zoom,bh=eh/zoom;
+  box={x:(center?.x??x+w/2)-bw/2,y:(center?.y??y+h/2)-bh/2,w:bw,h:bh};
+  redraw();
 }
+function fitArea(){zoom=1;refreshExtent();}
 function setArea(next) {
   area=next;
-  for (const [k,layer] of layers) layer.style.display=k===next?'inline':'none';
-  for (const tab of document.querySelectorAll('[data-area]')) tab.setAttribute('aria-pressed',String(tab.dataset.area===next));
-  const [, , w,h]=views[area];frame.style.aspectRatio=w+' / '+h;
+  for(const [k,layer] of layers)layer.style.display=k===next?'inline':'none';
+  for(const tab of document.querySelectorAll('[data-area]'))tab.setAttribute('aria-pressed',String(tab.dataset.area===next));
   fitArea();
 }
-function setZoom(value, anchor) {
-  value=limit(value,1,5);
-  if (value===zoom) return;
-  const [, ,w,h]=views[area];
-  const cx=anchor?.x ?? box.x+box.w/2;
-  const cy=anchor?.y ?? box.y+box.h/2;
-  const fx=(cx-box.x)/box.w, fy=(cy-box.y)/box.h;
-  zoom=value;box.w=w/value;box.h=h/value;
+function setZoom(value,anchor){
+  value=limit(value,1,maxZoom);
+  if(value===zoom)return;
+  const cx=anchor?.x??box.x+box.w/2,cy=anchor?.y??box.y+box.h/2;
+  const fx=(cx-box.x)/box.w,fy=(cy-box.y)/box.h;
+  zoom=value;box.w=extent.w/value;box.h=extent.h/value;
   box.x=cx-box.w*fx;box.y=cy-box.h*fy;redraw();
 }
-for (const tab of document.querySelectorAll('[data-area]')) tab.addEventListener('click',()=>setArea(tab.dataset.area));
+for(const tab of document.querySelectorAll('[data-area]'))tab.addEventListener('click',()=>setArea(tab.dataset.area));
+document.getElementById('airport-focus').addEventListener('click',()=>{
+  setArea('overview');
+  const m=layers.get('overview').firstElementChild.transform.baseVal.consolidate().matrix;
+  const center=new DOMPoint(1318,264).matrixTransform(m);
+  zoom=4.8;refreshExtent(center);
+});
+
 plus.addEventListener('click',()=>setZoom(zoom*1.5));
 minus.addEventListener('click',()=>setZoom(zoom/1.5));fit.addEventListener('click',fitArea);
-function toMapPoint(e) {
-  return new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
-}
-svg.addEventListener('wheel',e=>{
-  if (!e.ctrlKey && !e.metaKey) return;
-  e.preventDefault();setZoom(zoom*(e.deltaY<0?1.25:0.8),toMapPoint(e));
-},{passive:false});
-svg.addEventListener('pointerdown',e=>{
-  if (zoom<=1 || e.button!==0 || e.target.closest('[data-stop]')) return;
+function toMapPoint(e){
   const m=svg.getScreenCTM();
-  drag={id:e.pointerId,sx:e.clientX,sy:e.clientY,x:box.x,y:box.y,scaleX:m.a,scaleY:m.d};
-  svg.setPointerCapture(e.pointerId);svg.classList.add('dragging');
+  return m?new DOMPoint(e.clientX,e.clientY).matrixTransform(m.inverse()):null;
+}
+function toSourcePoint(e){
+  const hit=toMapPoint(e),[x,y,w,h]=views[area];
+  if(!hit||hit.x<x||hit.y<y||hit.x>x+w||hit.y>y+h)return null;
+  const m=layers.get(area).firstElementChild.transform.baseVal.consolidate().matrix;
+  const q=new DOMPoint(hit.x,hit.y).matrixTransform(m.inverse());
+  return {point:[q.x,q.y],scale:Math.abs(svg.getScreenCTM().a*m.a)};
+}
+new ResizeObserver(()=>{if(box)refreshExtent({x:box.x+box.w/2,y:box.y+box.h/2});}).observe(frame);
+frame.addEventListener('wheel',e=>{
+  const anchor=toMapPoint(e);
+  if(!anchor || !e.deltaY)return;
+  e.preventDefault();
+  const delta=e.deltaMode===1?e.deltaY*18:e.deltaMode===2?e.deltaY*220:e.deltaY;
+  setZoom(zoom*Math.exp(limit(-delta*.0022,-.46,.46)),anchor);
+},{passive:false});
+const touches=new Map();
+let pinch=null;
+const midpoint=()=>{
+  const [[ax,ay],[bx,by]]=[...touches.values()];
+  return {clientX:(ax+bx)/2,clientY:(ay+by)/2,distance:Math.hypot(ax-bx,ay-by)};
+};
+frame.addEventListener('pointerdown',e=>{
+  if(e.pointerType==='touch'){
+    touches.set(e.pointerId,[e.clientX,e.clientY]);
+    if(touches.size===2){
+      const mid=midpoint(),anchor=toMapPoint(mid);
+      if(anchor && mid.distance>1){
+        pinch={anchor,distance:mid.distance,zoom};
+        drag=null;gesture={id:e.pointerId,moved:true};
+        for(const key of touches.keys())frame.setPointerCapture(key);
+      }
+      return;
+    }
+    if(touches.size>2)return;
+  }
+  if(e.button!==0)return;
+  gesture={id:e.pointerId,x:e.clientX,y:e.clientY,moved:false};
+  if(zoom<=1||e.target.closest('[data-stop]'))return;
+  const hit=toMapPoint(e);
+  if(!hit)return;
+  drag={id:e.pointerId,hit,x:box.x,y:box.y};
 });
-svg.addEventListener('pointermove',e=>{
-  if (!drag || e.pointerId!==drag.id) return;
-  box.x=drag.x-(e.clientX-drag.sx)/drag.scaleX;
-  box.y=drag.y-(e.clientY-drag.sy)/drag.scaleY;redraw();
+frame.addEventListener('pointermove',e=>{
+  if(touches.has(e.pointerId)){
+    touches.set(e.pointerId,[e.clientX,e.clientY]);
+    if(pinch&&touches.size>=2){
+      const mid=midpoint(),hit=toMapPoint(mid);
+      if(hit){
+        const {w,h}=extent,fx=(hit.x-box.x)/box.w,fy=(hit.y-box.y)/box.h;
+        zoom=limit(pinch.zoom*mid.distance/pinch.distance,1,maxZoom);
+        box.w=w/zoom;box.h=h/zoom;box.x=pinch.anchor.x-box.w*fx;box.y=pinch.anchor.y-box.h*fy;redraw();
+      }
+      return;
+    }
+  }
+  if(!gesture||gesture.id!==e.pointerId)return;
+  if(Math.hypot(e.clientX-gesture.x,e.clientY-gesture.y)>5)gesture.moved=true;
+  if(!drag || e.pointerId!==drag.id || !gesture.moved)return;
+  if(!frame.hasPointerCapture(e.pointerId))frame.setPointerCapture(e.pointerId);
+  svg.classList.add('dragging');
+  const hit=toMapPoint(e);if(!hit)return;
+  box.x=drag.x-((hit.x-box.x)-(drag.hit.x-drag.x));
+  box.y=drag.y-((hit.y-box.y)-(drag.hit.y-drag.y));redraw();
 });
-function endDrag(e){if(drag?.id!==e.pointerId)return;drag=null;svg.classList.remove('dragging')}
-svg.addEventListener('lostpointercapture',endDrag);svg.addEventListener('pointercancel',endDrag);
+function endDrag(e){if(drag?.id!==e.pointerId)return;drag=null;svg.classList.remove('dragging');}
+function endTouch(e){touches.delete(e.pointerId);if(touches.size<2)pinch=null;endDrag(e);}
+frame.addEventListener('pointerup',endTouch);frame.addEventListener('lostpointercapture',endDrag);
+frame.addEventListener('pointercancel',e=>{endTouch(e);gesture=null;});
 function showStop(trigger){
   const id=trigger.dataset.stop, stop=stops.get(id);
   if (!stop) return;
   lastTrigger=trigger;
-  let marker=layers.get(area).querySelector('[data-stop="'+id+'"]');
-  if (!marker){setArea('overview');marker=layers.get(area).querySelector('[data-stop="'+id+'"]');}
-  if (zoom>1 && marker){
-    const b=marker.getBBox(), cx=b.x+b.width/2,cy=b.y+b.height/2;
-    if(cx<box.x || cy<box.y || cx>box.x+box.w || cy>box.y+box.h){
-      box.x=cx-box.w/2;box.y=cy-box.h/2;redraw();
-    }
-  }
-  for (const e of document.querySelectorAll('[data-stop]')) e.classList.toggle('selected', e.dataset.stop===id);
   document.getElementById('stop-name').textContent=stop.name;
   document.getElementById('stop-num').textContent=id;
   const label=document.getElementById('stop-area');
@@ -88,15 +175,49 @@ function showStop(trigger){
   preview.classList.toggle('no-photo',!stop.photo);
   preview.showModal();
 }
-for(const container of [svg,directory]) container.addEventListener('click',e=>{
+for(const marker of svg.querySelectorAll('[data-stop]')){
+  marker.removeAttribute('aria-haspopup');
+  const stop=stops.get(marker.dataset.stop);
+  marker.setAttribute('aria-label','Stop '+stop.id+', '+stop.name);
+}
+const stopDetails=document.getElementById('selected-stop');
+const stopText=document.getElementById('selected-stop-text');
+const stopPhoto=document.getElementById('selected-stop-photo');
+function selectMapStop(trigger){
+  const id=trigger.dataset.stop, stop=stops.get(id);
+  if(!stop) return;
+  for(const marker of svg.querySelectorAll('[data-stop]')){
+    marker.classList.toggle('selected',marker.dataset.stop===id);
+  }
+  stopDetails.hidden=false;
+  document.getElementById('selected-stop-title').textContent=id+'. '+stop.name;
+  stopText.textContent=stop.landmark;
+  stopPhoto.dataset.stop=id;
+  stopPhoto.hidden=!stop.photo;
+  svg.dispatchEvent(new CustomEvent('map-stop-selected',{detail:id}));
+}
+svg.addEventListener('click',e=>{
+  if(e.target.closest('[data-route-index]'))return;
   const trigger=e.target.closest('[data-stop]');
+  if(gesture?.moved){gesture=null;return;}
+  gesture=null;
+  if(trigger) selectMapStop(trigger);
+  else {
+    const detail=toSourcePoint(e);
+    if(detail)svg.dispatchEvent(new CustomEvent('map-route-point',{detail}));
+  }
+});
+directory.addEventListener('click',e=>{
+  const trigger=e.target.closest('button[data-stop]');
   if(trigger) showStop(trigger);
 });
+document.getElementById('selected-stop-close').addEventListener('click',()=>{stopDetails.hidden=true;});
+stopPhoto.addEventListener('click',()=>showStop(stopPhoto));
 svg.setAttribute('tabindex','0');
 svg.addEventListener('keydown',e=>{
   if(e.altKey||e.metaKey||e.ctrlKey)return;
   const trigger=e.target.closest('[data-stop]');
-  if(trigger && (e.key==='Enter'||e.key===' ')){e.preventDefault();showStop(trigger);return;}
+  if(trigger && (e.key==='Enter'||e.key===' ')){e.preventDefault();selectMapStop(trigger);return;}
   if(e.key==='+'||e.key==='=') {e.preventDefault();setZoom(zoom*1.5);return;}
   if(e.key==='-'){e.preventDefault();setZoom(zoom/1.5);return;}
   const steps={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
@@ -119,4 +240,52 @@ filter.addEventListener('click',()=>{
   for(const marker of svg.querySelectorAll('[data-stop]')) marker.style.display=enabled&&!stops.get(marker.dataset.stop).photo?'none':'';
   for(const row of directory.querySelectorAll('li[data-row]')) row.hidden=enabled && !stops.get(row.dataset.row).photo;
 });
+// At close zoom labels are lettered as vectors in the same original positions.
+(() => {
+  const signs=svg.querySelector('#road-shields'),ns=svg.namespaceURI;
+  const guides=new Map(shieldLinks.map(l=>[l.shield,l]));
+  const artwork=['major-roads','local-roads'].map(id=>{
+    const layer=svg.querySelector('#'+id);
+    return {color:layer.getAttribute('fill'),paths:[...layer.querySelectorAll('path')].map(path=>new Path2D(path.getAttribute('d')))};
+  });
+  const context=document.createElement('canvas').getContext('2d');
+  const bridges=document.createElementNS(ns,'g');bridges.classList.add('vector-bridge');
+  signs.prepend(bridges);
+  [...signs.querySelectorAll('image')].forEach((asset,i)=>{
+    const guide=guides.get(i);if(!guide)return;
+    const legend=guide.road==='I-41'?'41':guide.road;
+    const [x,y,w,h]=['x','y','width','height'].map(k=>+asset.getAttribute(k));
+    const badge=document.createElementNS(ns,'g');badge.classList.add('vector-shield');
+    vectorSigns.push({badge,x,y,w,h});
+    const mask=document.createElementNS(ns,'clipPath'),rect=document.createElementNS(ns,'rect');
+    mask.id='label-continuity-'+i;
+    for(const [k,v] of Object.entries({x:x-4,y:y-4,width:w+8,height:h+8}))rect.setAttribute(k,v);
+    mask.append(rect);artDefs.append(mask);
+    for(const [width,track] of guide.strokes){
+      const stroke=document.createElementNS(ns,'polyline');
+      const tests=[track[0],track.at(-1)].flatMap(([x,y])=>[[x,y],[x+2,y],[x-2,y],[x,y+2],[x,y-2]]);
+      const votes=artwork.map(({paths})=>tests.filter(([x,y])=>paths.some(path=>context.isPointInPath(path,x,y,'evenodd'))).length);
+      const color=(legend==='CB'||legend==='JJ'||votes[1]>votes[0])?artwork[1].color:artwork[0].color;
+      for(const [k,v] of Object.entries({points:track.map(ab=>ab.join(',')).join(' '),fill:'none',stroke:color,'stroke-width':width,'stroke-linecap':'round','stroke-linejoin':'round','clip-path':'url(#'+mask.id+')'}))stroke.setAttribute(k,v);
+      bridges.append(stroke);
+    }
+    const add=(tag,attrs,content)=>{
+      const e=document.createElementNS(ns,tag);
+      for(const [key,value] of Object.entries(attrs))e.setAttribute(key,value);
+      if(content)e.textContent=content;badge.append(e);
+    };
+    if(legend==='41'){
+      add('path',{d:'M10 14Q28 9 50 16Q72 9 90 14L93 49Q88 80 50 92Q12 80 7 49Z',fill:'#164e87',stroke:'#fff','stroke-width':4});
+      add('path',{d:'M10 14Q28 9 50 16Q72 9 90 14L92 33H8Z',fill:'#a7383b'});
+      add('text',{x:50,y:28,fill:'#fff','font-size':12,'text-anchor':'middle'},'INTERSTATE');
+      add('text',{x:50,y:72,fill:'#fff','font-size':43,'font-weight':700,'text-anchor':'middle'},legend);
+    }else{
+      const county=/[A-Z]/.test(legend);
+      add('rect',{x:9,y:13,width:82,height:73,rx:10,fill:'#fffef8',stroke:'#242e27','stroke-width':5});
+      if(county)add('text',{x:50,y:34,fill:'#182321','font-size':13,'font-weight':700,'text-anchor':'middle'},'COUNTY');
+      add('text',{x:50,y:county?67:69,fill:'#182321','font-size':county?36:46,'font-weight':750,'text-anchor':'middle'},legend);
+    }
+    signs.append(badge);
+  });
+})();
 setArea('overview');
