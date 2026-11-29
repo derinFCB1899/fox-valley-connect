@@ -30,6 +30,8 @@
   const list = $('route-stops');
   const format = 'fox-valley-connect-route';
   const maxPoints = 150;
+  const embeddedRoute = $('fox-valley-default-route');
+  const viewer = Boolean(embeddedRoute);
   let routes = [], draft = null, dirty = false, moving = -1, inserting = -1, broken = false, legs = [], history = [];
   const record=()=>{history.push(draft.points.map(p=>({...p})));if(history.length>60)history.shift();};
   const message = text => { status.textContent = text; };
@@ -45,7 +47,7 @@
   function guidance(){
     $('map-action').textContent= moving>=0?'Choose the new location for point '+(moving+1)+'.'
       :inserting>=0?'Click the road for the new point.'
-      :draft?draft.points.length===0?'Click the road where your route starts.':'Click to add a point · Drag a numbered point to move it'
+      :draft?draft.points.length===0?'Click the road where your route starts.':'Tap a road to add a point · Drag any waypoint to move it'
       :'Drag to pan · Scroll or pinch to zoom';
   }
   const validPoint = p => p && typeof p.x === 'number' && Number.isFinite(p.x) && p.x>=0 && p.x<=3300 &&
@@ -62,7 +64,7 @@
       const [x,y]=coords.get(id);return {x,y,mode:'manual',stop:id};
     })};
   }
-  try {
+  if(!viewer) try {
     const saved = JSON.parse(localStorage.getItem(key) || 'null');
     const old = saved===null ? JSON.parse(localStorage.getItem(oldKey) || '[]') : [];
     const candidates = saved ?? (Array.isArray(old)?old.map(migrate):[]);
@@ -87,10 +89,11 @@
     const radius=pinRadius();
     for(const pin of svg.querySelectorAll('.route-pin')){
       pin.firstElementChild.setAttribute('r',radius);
+      pin.querySelector('.waypoint-dot').setAttribute('r',radius*.32);
       const label=pin.lastElementChild;
       label.setAttribute('font-size',radius*(label.textContent.startsWith('×')?.78:1.12));
     }
-    for(const arrow of svg.querySelectorAll('.route-arrow-wing'))arrow.setAttribute('transform','scale('+radius*.96+')');
+    for(const arrow of svg.querySelectorAll('.route-arrow-wing'))arrow.setAttribute('transform','scale('+radius*(viewer ? .84 : .96)+')');
     for(const {hover} of overlays)hover.setAttribute('r',radius*.61);
   });
   function legFor(from,to){
@@ -146,6 +149,27 @@
       return {x:point.x,y:point.y,degrees:Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI};
     });
   }
+  function viewerArrows(path,scale,occupied){
+    const total=path.getTotalLength(), screen=total*scale;
+    if(screen<11)return [];
+    const n=Math.min(20,Math.max(1,Math.round(screen/52))), result=[];
+    for(let i=0;i<n;i++){
+      // Stagger arrows along their own paths where repeated passes overlap.
+      // Reposition along the route, never away from it into another lane.
+      for(const f of [.47,.25,.72,.12,.86]){
+        const at=total*(i+f)/n;
+        const p=path.getPointAtLength(at);
+        if(occupied.some(q=>Math.hypot(p.x-q.x,p.y-q.y)*scale<12))continue;
+        const delta=Math.min(1.6/scale,total/7);
+        const a=path.getPointAtLength(Math.max(0,at-delta)),b=path.getPointAtLength(Math.min(total,at+delta));
+        if(Math.hypot(b.x-a.x,b.y-a.y)<.03)continue;
+        occupied.push(p);
+        result.push({x:p.x,y:p.y,degrees:Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI});
+        break;
+      }
+    }
+    return result;
+  }
   function draw() {
     const sequence = draft?.points || [];
     const radius=pinRadius();
@@ -171,7 +195,8 @@
     for (const {matrix, lines, dots} of overlays) {
       const transform=([x,y])=>new DOMPoint(x,y).matrixTransform(matrix);
       lines.replaceChildren();dots.replaceChildren();
-      const arrows=[], mainLines=[], shown=new Set();
+      const arrows=[], mainLines=[], shown=new Set(), occupied=[];
+      const scale=Math.min(svg.clientWidth/box.w,svg.clientHeight/box.h);
       for(const {points,type} of [...legs,...joins]){
         if(type==='broken')continue;
         const value=paintedLeg(points).map(([command,...vertices])=>command+
@@ -186,17 +211,19 @@
         const outline=makeLine('route-line route-outline');
         lines.append(outline);
         mainLines.push(makeLine('route-line '+(type==='join'?'route-join':'route-road')));
-        for(const p of arrowSamples(outline)){
+        const candidates=viewer?(type==='join'?[]:viewerArrows(outline,scale,occupied)):arrowSamples(outline);
+        for(const p of candidates){
           const group=document.createElementNS(ns,'g');
           group.setAttribute('class','route-arrow');
           group.setAttribute('transform','translate('+p.x.toFixed(2)+' '+p.y.toFixed(2)+') rotate('+p.degrees.toFixed(1)+')');
           const wing=document.createElementNS(ns,'path');
           wing.setAttribute('class','route-arrow-wing');
           wing.setAttribute('d','M-.50-.60L.62 0-.50.60-.24 0Z');
-          wing.setAttribute('transform','scale('+radius*.96+')');group.append(wing);arrows.push(group);
+          wing.setAttribute('transform','scale('+radius*(viewer ? .84 : .96)+')');group.append(wing);arrows.push(group);
         }
       }
       lines.append(...mainLines,...arrows);
+      if(viewer)continue;
       for(const indices of grouped.values()){
         const i=indices.includes(moving)?moving:indices[0];
         const q=transform(xy(sequence[i]));
@@ -208,13 +235,47 @@
         pin.setAttribute('aria-label','Revisit point '+(i+1)+(indices.length>1?', '+indices.length+' visits here':'')+'. Drag to move.');
         const dot=document.createElementNS(ns,'circle');
         dot.setAttribute('cx',q.x);dot.setAttribute('cy',q.y);dot.setAttribute('r',radius);
+        dot.setAttribute('class','waypoint-target');
+        const compact=dot.cloneNode(false);
+        compact.setAttribute('class','waypoint-dot');
+        compact.setAttribute('r',radius*.32);
         const text=document.createElementNS(ns,'text');
         text.setAttribute('x',q.x);text.setAttribute('y',q.y);
         text.setAttribute('font-size',radius*(indices.length>1?.78:1.12));
         text.textContent=indices.length>1?'×'+indices.length:i+1;
-        pin.append(dot,text);dots.append(pin);
+        pin.append(dot,compact,text);dots.append(pin);
       }
     }
+  }
+  if(viewer){
+    document.documentElement.classList.add('is-route-viewer');
+    const error=$('route-view-error');
+    const report=text=>{error.textContent=text;error.hidden=false;};
+    const switchTheme=$('theme-toggle');
+    document.querySelector('.map-top').append(switchTheme);
+    svg.classList.add('show-road-labels');
+    $('zoom-fit').setAttribute('aria-label','Fit full map');
+    $('zoom-fit').title='Fit full map';
+    let data;
+    try { data=JSON.parse(embeddedRoute.textContent); } catch (_) {}
+    if(!valid(data)||data.format!==format||data.version!==2){
+      report('Route unavailable.');
+      return;
+    }
+    draft=data;
+    let renderedScale=null, timer;
+    function update(){
+      const scale=Math.min(svg.clientWidth/box.w,svg.clientHeight/box.h);
+      if(scale===renderedScale)return;
+      renderedScale=scale;
+      draw();
+      if(broken)report('Some parts of this route could not be drawn.');
+    }
+    svg.addEventListener('map-view-change',()=>{
+      clearTimeout(timer);timer=setTimeout(update,85);
+    });
+    update();
+    return;
   }
   function rows() {
     const sequence = draft?.points || [];
@@ -500,8 +561,11 @@
     const view=overlays[[...layers.keys()].indexOf(area)];
     const pos=new DOMPoint(...p).matrixTransform(view.matrix);
     const circle=view.dots.querySelector('.route-pin.active circle');
-    const text=circle?.nextElementSibling;
-    if(circle&&text){circle.setAttribute('cx',pos.x);circle.setAttribute('cy',pos.y);text.setAttribute('x',pos.x);text.setAttribute('y',pos.y);}
+    const dot=circle?.nextElementSibling,text=dot?.nextElementSibling;
+    if(circle&&text){
+      for(const handle of [circle,dot]){handle.setAttribute('cx',pos.x);handle.setAttribute('cy',pos.y);}
+      text.setAttribute('x',pos.x);text.setAttribute('y',pos.y);
+    }
   });
   window.addEventListener('pointerup',e=>{
     if(!pinDrag||pinDrag.id!==e.pointerId)return;

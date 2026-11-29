@@ -22,6 +22,61 @@ const artDefs=svg.querySelector('defs');
   g.append(path);svg.querySelector('#major-roads').after(g);
 }
 
+const themeButton=document.getElementById('theme-toggle');
+const scheme=matchMedia('(prefers-color-scheme: dark)');
+const prefKey={theme:'fox-valley-connect.theme',waypoint:'fox-valley-connect.waypoint-labels',road:'fox-valley-connect.road-labels'};
+const readPref=key=>{try{return localStorage.getItem(key)}catch(_){return null}};
+const writePref=(key,value)=>{try{localStorage.setItem(key,value)}catch(_){}};
+// Set actual SVG presentation attributes: the map artwork is rendered through
+// <use>, whose shadow tree does not match ancestor CSS consistently in all browsers.
+const mapPaints = {
+  'green-space':'#1e2c40', buildings:'#2a384c', water:'#203755',
+  airport:'#394963','local-roads':'#798da9','major-roads':'#b99356',
+  'secondary-line':'#a78db0','lake-label':'#a5b8d8'
+};
+const mapPaintLayers=Object.entries(mapPaints).map(([id,night])=>{
+  const el=document.getElementById(id);
+  return {el,day:el.getAttribute('fill'),night};
+});
+const dayPaintById=new Map(mapPaintLayers.map(({el,day})=>[el.id,day]));
+const airportStroke=svg.querySelector('#airport-access path');
+const airportDay=airportStroke.getAttribute('stroke');
+function paintMap(dark){
+  for(const {el,day,night} of mapPaintLayers)el.setAttribute('fill',dark?night:day);
+  airportStroke.setAttribute('stroke',dark?mapPaints['local-roads']:airportDay);
+  for(const edge of svg.querySelectorAll('#geography [data-map-paint]')){
+    const id=edge.dataset.mapPaint;
+    edge.setAttribute('stroke',dark?mapPaints[id]:dayPaintById.get(id));
+  }
+}
+function setTheme(dark){
+  document.documentElement.dataset.theme=dark?'dark':'light';
+  paintMap(dark);
+  document.querySelector('meta[name="theme-color"]').content=dark?'#0d172c':'#f2f6f3';
+  themeButton.setAttribute('aria-pressed',String(dark));
+  themeButton.title=dark?'Switch to light mode':'Switch to dark mode';
+  themeButton.querySelector('use').setAttribute('href',dark?'#sun-icon':'#moon-icon');
+}
+setTheme((readPref(prefKey.theme)??(scheme.matches?'dark':'light'))==='dark');
+scheme.addEventListener('change',e=>{if(!readPref(prefKey.theme))setTheme(e.matches)});
+themeButton.addEventListener('click',()=>{
+  const dark=document.documentElement.dataset.theme!=='dark';
+  writePref(prefKey.theme,dark?'dark':'light');setTheme(dark);
+});
+for(const [id,key,className,initial] of [
+  ['waypoint-label-toggle',prefKey.waypoint,'show-waypoint-labels',false],
+  ['road-label-toggle',prefKey.road,'show-road-labels',true],
+]){
+  const toggle=document.getElementById(id);
+  toggle.checked=(readPref(key)??String(initial))==='true';
+  const sync=()=>svg.classList.toggle(className,toggle.checked);
+  sync();
+  toggle.addEventListener('change',()=>{sync();writePref(key,String(toggle.checked));});
+}
+const mapOptions=document.getElementById('map-options');
+document.addEventListener('click',e=>{if(mapOptions.open&&!mapOptions.contains(e.target))mapOptions.open=false});
+mapOptions.addEventListener('keydown',e=>{if(e.key==='Escape'&&mapOptions.open){mapOptions.open=false;mapOptions.querySelector('summary').focus();}});
+
 const stopMarkers=[...svg.querySelectorAll('g[data-stop]')].map(el=>{const foot=el.querySelector('circle');return {el,x:+foot.getAttribute('cx'),y:+foot.getAttribute('cy'),r:+el.querySelector('.stop-badge').getAttribute('r')};});
 const vectorSigns=[];
 for(const [name,layer] of layers){
@@ -44,12 +99,10 @@ function redraw() {
       const ratio=limit(px*r,8.5,15)/(px*r);
       el.setAttribute('transform','translate('+x+' '+y+') scale('+ratio+') translate('+(-x)+' '+(-y)+')');
     }
-    if(zoom>=2.2){
-      const artScale=+layers.get(area).firstElementChild.transform.baseVal.consolidate().matrix.a;
-      for(const {badge,x,y,w,h} of vectorSigns){
-        const z=Math.min(1,43/(Math.max(w,h)*px*artScale));
-        badge.setAttribute('transform','translate('+(x+w*(1-z)/2)+' '+(y+h*(1-z)/2)+') scale('+w*z/100+' '+h*z/100+')');
-      }
+    const artScale=+layers.get(area).firstElementChild.transform.baseVal.consolidate().matrix.a;
+    for(const {badge,x,y,w,h} of vectorSigns){
+      const z=Math.min(1,43/(Math.max(w,h)*px*artScale));
+      badge.setAttribute('transform','translate('+(x+w*(1-z)/2)+' '+(y+h*(1-z)/2)+') scale('+w*z/100+' '+h*z/100+')');
     }
   }
   minus.disabled=fit.disabled=zoom<=1;plus.disabled=zoom>=maxZoom;
@@ -177,25 +230,62 @@ function showStop(trigger){
 }
 for(const marker of svg.querySelectorAll('[data-stop]')){
   marker.removeAttribute('aria-haspopup');
+  marker.setAttribute('aria-controls','selected-stop');
+  marker.setAttribute('aria-expanded','false');
   const stop=stops.get(marker.dataset.stop);
   marker.setAttribute('aria-label','Stop '+stop.id+', '+stop.name);
 }
 const stopDetails=document.getElementById('selected-stop');
 const stopText=document.getElementById('selected-stop-text');
 const stopPhoto=document.getElementById('selected-stop-photo');
+const stage=frame.parentElement;
+let selectedStop=null;
+function positionStopCard(){
+  if(!selectedStop||stopDetails.hidden)return;
+  const marker=layers.get(area).querySelector('g[data-stop="'+selectedStop+'"]');
+  const rect=stage.getBoundingClientRect();
+  const badge=marker?.querySelector('.stop-badge');
+  const center=badge?.getScreenCTM();
+  if(!center){stopDetails.style.visibility='hidden';return;}
+  const pt=new DOMPoint(badge.cx.baseVal.value,badge.cy.baseVal.value).matrixTransform(center);
+  const x=pt.x-rect.left,y=pt.y-rect.top;
+  const visible=x>=0&&x<=rect.width&&y>=0&&y<=rect.height;
+  stopDetails.style.visibility=visible?'':'hidden';
+  if(!visible)return;
+  const w=stopDetails.offsetWidth,h=stopDetails.offsetHeight;
+  stopDetails.style.setProperty('--popup-x',limit(x-w/2,12,rect.width-w-12)+'px');
+  const above=y-h-25;
+  stopDetails.style.setProperty('--popup-y',limit(above>=58?above:y+24,60,Math.max(60,rect.height-h-12))+'px');
+}
+function setStopSelection(id){
+  selectedStop=id;
+  for(const marker of svg.querySelectorAll('[data-stop]')){
+    const active=marker.dataset.stop===id;
+    marker.classList.toggle('selected',active);
+    marker.setAttribute('aria-expanded',String(active));
+  }
+}
 function selectMapStop(trigger){
   const id=trigger.dataset.stop, stop=stops.get(id);
-  if(!stop) return;
-  for(const marker of svg.querySelectorAll('[data-stop]')){
-    marker.classList.toggle('selected',marker.dataset.stop===id);
-  }
-  stopDetails.hidden=false;
+  if(!stop)return;
+  setStopSelection(id);
   document.getElementById('selected-stop-title').textContent=id+'. '+stop.name;
   stopText.textContent=stop.landmark;
-  stopPhoto.dataset.stop=id;
   stopPhoto.hidden=!stop.photo;
+  stopPhoto.alt=stop.photo?stop.alt:'';
+  if(stop.photo)stopPhoto.src=stop.photo;
+  else stopPhoto.removeAttribute('src');
+  stopDetails.hidden=false;
+  positionStopCard();
   svg.dispatchEvent(new CustomEvent('map-stop-selected',{detail:id}));
 }
+function closeStopCard(restoreFocus){
+  const marker=selectedStop&&layers.get(area).querySelector('g[data-stop="'+selectedStop+'"]');
+  stopDetails.hidden=true;setStopSelection(null);
+  if(restoreFocus&&marker?.getScreenCTM())marker.focus({preventScroll:true});
+}
+svg.addEventListener('map-view-change',positionStopCard);
+stage.addEventListener('keydown',e=>{if(e.key==='Escape'&&!stopDetails.hidden){e.preventDefault();closeStopCard(true);}});
 svg.addEventListener('click',e=>{
   if(e.target.closest('[data-route-index]'))return;
   const trigger=e.target.closest('[data-stop]');
@@ -203,6 +293,7 @@ svg.addEventListener('click',e=>{
   gesture=null;
   if(trigger) selectMapStop(trigger);
   else {
+    if(document.documentElement.classList.contains('is-route-viewer')){closeStopCard(false);return;}
     const detail=toSourcePoint(e);
     if(detail)svg.dispatchEvent(new CustomEvent('map-route-point',{detail}));
   }
@@ -211,8 +302,7 @@ directory.addEventListener('click',e=>{
   const trigger=e.target.closest('button[data-stop]');
   if(trigger) showStop(trigger);
 });
-document.getElementById('selected-stop-close').addEventListener('click',()=>{stopDetails.hidden=true;});
-stopPhoto.addEventListener('click',()=>showStop(stopPhoto));
+document.getElementById('selected-stop-close').addEventListener('click',()=>closeStopCard(true));
 svg.setAttribute('tabindex','0');
 svg.addEventListener('keydown',e=>{
   if(e.altKey||e.metaKey||e.ctrlKey)return;
@@ -246,7 +336,7 @@ filter.addEventListener('click',()=>{
   const guides=new Map(shieldLinks.map(l=>[l.shield,l]));
   const artwork=['major-roads','local-roads'].map(id=>{
     const layer=svg.querySelector('#'+id);
-    return {color:layer.getAttribute('fill'),paths:[...layer.querySelectorAll('path')].map(path=>new Path2D(path.getAttribute('d')))};
+    return {id,paths:[...layer.querySelectorAll('path')].map(path=>new Path2D(path.getAttribute('d')))};
   });
   const context=document.createElement('canvas').getContext('2d');
   const bridges=document.createElementNS(ns,'g');bridges.classList.add('vector-bridge');
@@ -265,7 +355,9 @@ filter.addEventListener('click',()=>{
       const stroke=document.createElementNS(ns,'polyline');
       const tests=[track[0],track.at(-1)].flatMap(([x,y])=>[[x,y],[x+2,y],[x-2,y],[x,y+2],[x,y-2]]);
       const votes=artwork.map(({paths})=>tests.filter(([x,y])=>paths.some(path=>context.isPointInPath(path,x,y,'evenodd'))).length);
-      const color=(legend==='CB'||legend==='JJ'||votes[1]>votes[0])?artwork[1].color:artwork[0].color;
+      const roadId=(legend==='CB'||legend==='JJ'||votes[1]>votes[0])?artwork[1].id:artwork[0].id;
+      const color=document.documentElement.dataset.theme==='dark'?mapPaints[roadId]:dayPaintById.get(roadId);
+      stroke.dataset.mapPaint=roadId;
       for(const [k,v] of Object.entries({points:track.map(ab=>ab.join(',')).join(' '),fill:'none',stroke:color,'stroke-width':width,'stroke-linecap':'round','stroke-linejoin':'round','clip-path':'url(#'+mask.id+')'}))stroke.setAttribute(k,v);
       bridges.append(stroke);
     }
