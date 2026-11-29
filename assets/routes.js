@@ -99,24 +99,52 @@
     const a=anchor(from),b=anchor(to);
     return a&&b?roadPath.drivenPath(a,b,to.mode==='manual'):null;
   }
-  function arrowSamples(points){
-    const lengths=[];let total=0;
-    for(let i=1;i<points.length;i++){
-      const a=points[i-1],b=points[i];
-      const len=Math.hypot(b.x-a.x,b.y-a.y);
-      if(len>0){lengths.push({a,b,len,start:total});total+=len;}
+  const paintCache = new WeakMap();
+  const blend = (a,b,t) => [a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
+
+  // This is only the painted line. Routing, joins, waypoint positions and
+  // export continue to use the exact original points and traced leg geometry.
+  function paintedLeg(points) {
+    if(paintCache.has(points))return paintCache.get(points);
+    const commands=[['M',points[0]]];
+    for(let i=1;i<points.length-1;i++){
+      const a=points[i-1],b=points[i],c=points[i+1];
+      const ab=Math.hypot(b[0]-a[0],b[1]-a[1]),bc=Math.hypot(c[0]-b[0],c[1]-b[1]);
+      const dot=(b[0]-a[0])*(c[0]-b[0])+(b[1]-a[1])*(c[1]-b[1]);
+      let corner=null;
+      // Leave hairpins and nearly straight runs alone. Clip only a small
+      // part of either segment, keeping the same road through each bend.
+      if(ab&&bc&&dot/(ab*bc)>-.5&&dot/(ab*bc)<.999){
+        for(const max of [5,2.5,1]){
+          const inset=Math.min(max,ab*.36,bc*.36);
+          if(inset<.3)continue;
+          const from=blend(b,a,inset/ab),to=blend(b,c,inset/bc);
+          let last=from,clear=roadPath.onRoad(last);
+          const n=Math.ceil(inset*20);
+          for(let j=1;clear&&j<=n;j++){
+            const t=j/n,next=blend(blend(from,b,t),blend(b,to,t),t);
+            clear=roadPath.segmentOnRoad(last,next);last=next;
+          }
+          if(clear){corner=[['L',from],['Q',b,to]];break;}
+        }
+      }
+      if(corner)commands.push(...corner);else commands.push(['L',b]);
     }
-    if(total<6)return [];
-    // Keep one arrow even on a short turn. Longer legs have regular arrows.
-    const n=Math.min(12,Math.max(1,Math.round(total/48))), result=[];
-    for(let i=0;i<n;i++){
-      const at=total*(i+.38)/n;
-      const edge=lengths.find(e=>at<=e.start+e.len);
-      if(!edge)continue;
-      const t=(at-edge.start)/edge.len,{a,b}=edge;
-      result.push({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,degrees:Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI});
-    }
-    return result;
+    commands.push(['L',points.at(-1)]);
+    paintCache.set(points,commands);
+    return commands;
+  }
+  function arrowSamples(path){
+    const length=path.getTotalLength();
+    if(length<6)return [];
+    const n=Math.min(12,Math.max(1,Math.round(length/48)));
+    return Array.from({length:n},(_,i)=>{
+      const at=length*(i+.38)/n;
+      const point=path.getPointAtLength(at);
+      const a=path.getPointAtLength(Math.max(0,at-.6));
+      const b=path.getPointAtLength(Math.min(length,at+.6));
+      return {x:point.x,y:point.y,degrees:Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI};
+    });
   }
   function draw() {
     const sequence = draft?.points || [];
@@ -146,16 +174,19 @@
       const arrows=[], mainLines=[], shown=new Set();
       for(const {points,type} of [...legs,...joins]){
         if(type==='broken')continue;
-        const projected=points.map(transform);
-        const value=projected.map(q=>q.x.toFixed(2)+','+q.y.toFixed(2)).join(' ');
+        const value=paintedLeg(points).map(([command,...vertices])=>command+
+          vertices.map(v=>{const q=transform(v);return q.x.toFixed(5)+','+q.y.toFixed(5);}).join(' ')).join(' ');
         if(shown.has(value))continue; // Repeated laps remain separate visits, not thicker artwork.
         shown.add(value);
-        for(const cn of ['route-line route-outline','route-line '+(type==='join'?'route-join':'route-road')]){
-          const line=document.createElementNS(ns,'polyline');
-          line.setAttribute('class',cn);line.setAttribute('points',value);
-          if(cn.includes('outline'))lines.append(line);else mainLines.push(line);
-        }
-        for(const p of arrowSamples(projected)){
+        const makeLine=(className)=>{
+          const line=document.createElementNS(ns,'path');
+          line.setAttribute('class',className);line.setAttribute('d',value);
+          return line;
+        };
+        const outline=makeLine('route-line route-outline');
+        lines.append(outline);
+        mainLines.push(makeLine('route-line '+(type==='join'?'route-join':'route-road')));
+        for(const p of arrowSamples(outline)){
           const group=document.createElementNS(ns,'g');
           group.setAttribute('class','route-arrow');
           group.setAttribute('transform','translate('+p.x.toFixed(2)+' '+p.y.toFixed(2)+') rotate('+p.degrees.toFixed(1)+')');
